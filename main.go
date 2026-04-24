@@ -15,7 +15,6 @@ const (
 	MAX_ENEMIES               = 10
 	SCREEN_WIDTH              = 120
 	SCREEN_HEIGHT             = 30
-	CONFETTI_DURATION         = 1500 * time.Millisecond // Particles disappear after 1.5 seconds
 	MAX_CONFETTI              = 500
 	FLASH_DURATION            = 800 * time.Millisecond
 	FLASH_INTERVAL            = 100 * time.Millisecond
@@ -25,16 +24,28 @@ const (
 	LEVEL_TRANSITION_DURATION = 2000 * time.Millisecond
 	MAX_BOXES                 = 10
 	MIN_BOXES                 = 3
-	MAX_BLOOD_EFFECTS         = 20
 	MAX_POWERUPS              = 5
 	POWERUP_SPAWN_CHANCE      = 20 // 1 in 20 = 5%
+	MAX_BLOOD_EFFECTS         = 200
+	MAX_THROWN_BOXES          = 10
+	SPECIAL_ENEMY_CHANCE      = 20 // 1 in 20 = 5%
+	THROWN_BOX_BASE_W         = 4
+	THROWN_BOX_BASE_H         = 2
+	THROWN_BOX_GROW_RATE      = 0.07
+	THROWN_BOX_MAX_SCALE      = 6.0
+	THROWN_BOX_DAMAGE         = 15
+	THROWN_BOX_COOLDOWN       = 3500 * time.Millisecond
+	STARTING_LIVES            = 3
+	BONUS_LIFE_SCORE          = 500
+	EXTRA_LIFE_CHANCE         = 100 // 1 in 100 = 1%
 )
 
 // Powerup types
 const (
-	POWERUP_HEALTH   = 0
-	POWERUP_SHOTGUN  = 1
+	POWERUP_HEALTH      = 0
+	POWERUP_SHOTGUN     = 1
 	POWERUP_SCREENCLEAR = 2
+	POWERUP_EXTRA_LIFE  = 3
 )
 
 type Enemy struct {
@@ -61,20 +72,41 @@ type Enemy struct {
 	LastDamageTime   time.Time
 	Headshot         bool
 	HeadshotStart    time.Time
+	LastThrow        time.Time
+	HitsTaken        int
+}
+
+type ThrownBox struct {
+	CenterX  float64
+	CenterY  float64
+	Scale    float64
+	Active   bool
+	OwnerIdx int
+}
+
+func (b ThrownBox) bounds() (int, int, int, int) {
+	w := int(float64(THROWN_BOX_BASE_W) * b.Scale)
+	h := int(float64(THROWN_BOX_BASE_H) * b.Scale)
+	if w < 2 {
+		w = 2
+	}
+	if h < 2 {
+		h = 2
+	}
+	x := int(b.CenterX) - w/2
+	y := int(b.CenterY) - h/2
+	return x, y, w, h
 }
 
 type BrokenPiece struct {
-	X               float64
-	Y               float64
-	Vx              float64
-	Vy              float64
-	Char            byte
-	Active          bool
-	BounceCount     int
-	BounceLocations [][2]int
-	Life            float64
-	GroundLevel     float64
-	SpawnTime       time.Time
+	X           float64
+	Y           float64
+	Vx          float64
+	Vy          float64
+	Char        byte
+	Active      bool
+	Life        int
+	GroundLevel float64
 }
 
 type Confetti struct {
@@ -83,21 +115,19 @@ type Confetti struct {
 	Vx          float64
 	Vy          float64
 	Active      bool
-	SpawnTime   time.Time
 	Symbol      byte
-	Life        float64
-	Gravity     float64
-	FollowPiece int
+	Life        int
+	Color       string // "red", "yellow", "white" for surface marking
 	GroundLevel float64
-	Landed      bool
 }
 
 type BloodEffect struct {
-	X           float64
-	Y           float64
-	TargetY     float64
-	Active      bool
-	SpawnTime   time.Time
+	X      float64
+	Y      float64
+	Vx     float64
+	Vy     float64
+	Active bool
+	Life   int
 }
 
 type Powerup struct {
@@ -119,9 +149,10 @@ type Model struct {
 	enemies              [MAX_ENEMIES]Enemy
 	confetti             [MAX_CONFETTI]Confetti
 	brokenPieces         [MAX_BROKEN_PIECES]BrokenPiece
-	bloodEffects         [MAX_BLOOD_EFFECTS]BloodEffect
 	powerups             [MAX_POWERUPS]Powerup
-	bounceMarkers        [SCREEN_HEIGHT][SCREEN_WIDTH]bool
+	bloodEffects         [MAX_BLOOD_EFFECTS]BloodEffect
+	thrownBoxes          [MAX_THROWN_BOXES]ThrownBox
+	touchedCells         [SCREEN_HEIGHT][SCREEN_WIDTH]string // Tracks marked surfaces
 	score                int
 	level                int
 	lastLevelScore       int
@@ -137,9 +168,13 @@ type Model struct {
 	gameStarted          bool
 	termWidth            int
 	termHeight           int
-	killerEnemyIndex     int // Index of enemy that killed the player (-1 if none)
-	shotgunAmmo          int // Number of shotgun shots remaining
+	killerEnemyIndex     int  // Index of enemy that killed the player (-1 if none)
+	shotgunAmmo          int  // Number of shotgun shots remaining
 	screenFlash          bool // Single frame flash effect
+	ammo                 int  // Current ammo (max 10)
+	needsReload          bool // Whether player needs to reload
+	lives                int
+	lastBonusLifeScore   int // Last score threshold at which a bonus life was awarded
 }
 
 var enemyANormal = [3][4]byte{
@@ -166,6 +201,18 @@ var enemyBShooting = [3][4]byte{
 	{'/', ' ', ')', ' '},
 }
 
+var enemyCNormal = [3][4]byte{
+	{' ', '@', ' ', ' '},
+	{'<', '=', '>', ' '},
+	{'/', ' ', '\\', ' '},
+}
+
+var enemyCShooting = [3][4]byte{
+	{' ', '@', ' ', ' '},
+	{'<', '=', '*', ' '},
+	{'/', ' ', '\\', ' '},
+}
+
 type tickMsg time.Time
 
 func tick() tea.Cmd {
@@ -183,6 +230,9 @@ func initialModel() Model {
 		termWidth:        120, // Default, will be updated by WindowSizeMsg
 		termHeight:       40,  // Default, will be updated by WindowSizeMsg
 		killerEnemyIndex: -1,  // No killer enemy initially
+		ammo:             10,  // Start with 10 ammo
+		needsReload:      false,
+		lives:            STARTING_LIVES,
 	}
 	m.initScreen()
 	return m
@@ -246,19 +296,12 @@ func (m *Model) drawLevel() {
 		}
 	}
 
-	for i := 0; i < MAX_BROKEN_PIECES; i++ {
-		if !m.brokenPieces[i].Active && len(m.brokenPieces[i].BounceLocations) > 0 {
-			for _, bounceLoc := range m.brokenPieces[i].BounceLocations {
-				if bounceLoc[0] >= 0 && bounceLoc[0] < SCREEN_WIDTH &&
-					bounceLoc[1] >= 0 && bounceLoc[1] < SCREEN_HEIGHT {
-					m.bounceMarkers[bounceLoc[1]][bounceLoc[0]] = false
-				}
-			}
-			m.brokenPieces[i].BounceLocations = nil
+	// Draw ground line with touched cell coloring
+	for x := 0; x < SCREEN_WIDTH; x++ {
+		if m.touchedCells[SCREEN_HEIGHT-1][x] != "" {
+			// Ground cell was touched - will be colored in rendering
 		}
 	}
-
-	// Removed ground line
 
 	boxes := [5][10]byte{
 		{'+', '-', '-', '-', '-', '-', '-', '-', '-', '+'},
@@ -380,6 +423,7 @@ func (m *Model) initEnemies() {
 		m.enemies[i].FlashCount = 0
 		m.enemies[i].DamageFlash = false
 		m.enemies[i].LastDamageTime = now
+		m.enemies[i].HitsTaken = 0
 		// Chance to start moving around after spawning
 		if rand.Intn(20) == 0 {
 			m.enemies[i].Moving = true
@@ -427,18 +471,7 @@ func (m *Model) initEnemies() {
 	}
 }
 
-func (m *Model) clearOldConfetti() {
-	currentTime := time.Now()
-	for i := 0; i < MAX_CONFETTI; i++ {
-		if m.confetti[i].Active && currentTime.Sub(m.confetti[i].SpawnTime) > CONFETTI_DURATION {
-			m.confetti[i].Active = false
-		}
-	}
-}
-
-func (m *Model) spawnConfetti(x, y int, count int, spread float64, clickedChar byte, followPiece int, groundLevel float64) {
-	m.clearOldConfetti()
-
+func (m *Model) spawnConfetti(x, y int, count int, color string, groundLevel float64) {
 	spawned := 0
 
 	for i := 0; i < MAX_CONFETTI && spawned < count; i++ {
@@ -446,32 +479,28 @@ func (m *Model) spawnConfetti(x, y int, count int, spread float64, clickedChar b
 			m.confetti[i].X = float64(x)
 			m.confetti[i].Y = float64(y)
 
-			// More realistic explosion pattern - particles fly outward from impact point
+			// Dense cloud explosion - particles stay near impact point
 			angle := rand.Float64() * 6.28
-			// Particles fly faster initially, with more variation
-			speed := 2.0 + rand.Float64()*spread*1.2
+			speed := 0.5 + rand.Float64()*1.0 // Speed between 0.5 and 1.5 (concentrated)
 			m.confetti[i].Vx = math.Cos(angle) * speed
-			m.confetti[i].Vy = math.Sin(angle)*speed - 1.5 // More upward initial velocity
-
-			// Add impact-based directional bias (particles tend to fly away from impact)
-			impactDirection := (rand.Float64() - 0.5) * 0.8
-			m.confetti[i].Vx += impactDirection
-			m.confetti[i].Vy += -0.5 - rand.Float64()*0.5 // Additional upward burst
+			m.confetti[i].Vy = math.Sin(angle) * speed
 
 			m.confetti[i].Active = true
-			m.confetti[i].SpawnTime = time.Now()
-			m.confetti[i].Life = 1.0
-			// Variable gravity for different particle weights
-			m.confetti[i].Gravity = 0.3 + rand.Float64()*0.4
-			m.confetti[i].FollowPiece = followPiece
+			m.confetti[i].Life = 30 // 30 frames lifetime
+			m.confetti[i].Color = color
 			m.confetti[i].GroundLevel = groundLevel
-			m.confetti[i].Landed = false
 
-			// Use original particle symbols
-			if rand.Intn(2) == 0 {
+			// Use varied particle symbols
+			symbolChoice := rand.Intn(4)
+			switch symbolChoice {
+			case 0:
 				m.confetti[i].Symbol = ','
-			} else {
+			case 1:
 				m.confetti[i].Symbol = '.'
+			case 2:
+				m.confetti[i].Symbol = '*'
+			default:
+				m.confetti[i].Symbol = '\''
 			}
 
 			spawned++
@@ -480,7 +509,7 @@ func (m *Model) spawnConfetti(x, y int, count int, spread float64, clickedChar b
 }
 
 func (m *Model) spawnRicochetParticles(x, y int) {
-	count := 2 + rand.Intn(2) // 2-3 particles for ricochet
+	count := 4 + rand.Intn(4)
 	spawned := 0
 
 	for i := 0; i < MAX_CONFETTI && spawned < count; i++ {
@@ -488,30 +517,16 @@ func (m *Model) spawnRicochetParticles(x, y int) {
 			m.confetti[i].X = float64(x)
 			m.confetti[i].Y = float64(y)
 
-			// Ricochet particles have more realistic bounce angles
-			// Most ricochets go up and outward at shallow angles
-			baseAngle := -0.3 - rand.Float64()*0.4 // -0.3 to -0.7 radians (upward angles)
-			sideDirection := 1.0
-			if rand.Intn(2) == 0 {
-				sideDirection = -1.0
-			}
-			angle := baseAngle * sideDirection
-
-			// Ricochets are fast but lose energy quickly
-			speed := 1.5 + rand.Float64()*1.0
-			m.confetti[i].Vx = math.Cos(angle) * speed * sideDirection
-			m.confetti[i].Vy = math.Sin(angle) * speed
+			// Small ricochet pattern - fast tight puff
+			speed := 1.4 + rand.Float64()*0.8 // Speed between 1.4 and 2.2
+			m.confetti[i].Vx = speed * (rand.Float64()*2 - 1)
+			m.confetti[i].Vy = speed * (rand.Float64()*2 - 1)
 
 			m.confetti[i].Active = true
-			m.confetti[i].SpawnTime = time.Now()
-			m.confetti[i].Life = 1.0
-			m.confetti[i].Gravity = 0      // No gravity for ricochet particles - they fade quickly
-			m.confetti[i].FollowPiece = -2 // Special marker for ricochet particles
-			m.confetti[i].GroundLevel = float64(SCREEN_HEIGHT - 1)
-			m.confetti[i].Landed = false
-
-			// Use small dot symbol
+			m.confetti[i].Life = 5 // Short life so particles stay near click
+			m.confetti[i].Color = "yellow"
 			m.confetti[i].Symbol = '.'
+			m.confetti[i].GroundLevel = float64(SCREEN_HEIGHT - 1)
 
 			spawned++
 		}
@@ -519,7 +534,7 @@ func (m *Model) spawnRicochetParticles(x, y int) {
 }
 
 func (m *Model) spawnBoxParticles(x, y int, groundLevel float64) {
-	count := 3 + rand.Intn(4) // 3-6 particles for box hits
+	count := 6 + rand.Intn(6)
 	spawned := 0
 
 	for i := 0; i < MAX_CONFETTI && spawned < count; i++ {
@@ -527,45 +542,24 @@ func (m *Model) spawnBoxParticles(x, y int, groundLevel float64) {
 			m.confetti[i].X = float64(x)
 			m.confetti[i].Y = float64(y)
 
-			// Box particles simulate wood/debris chunks
-			angle := (rand.Float64() - 0.5) * 1.8 // Moderate spread
-			speed := 0.8 + rand.Float64()*0.8
-			m.confetti[i].Vx = math.Cos(angle) * speed
-			m.confetti[i].Vy = -0.3 - rand.Float64()*0.7 // Variable upward velocity
-
-			// Add some random horizontal bias (debris tends to scatter more)
-			m.confetti[i].Vx += (rand.Float64() - 0.5) * 0.6
+			// Box debris pattern - localized cloud
+			speed := 0.6 + rand.Float64()*0.8 // Speed between 0.6 and 1.4 (localized)
+			m.confetti[i].Vx = speed * (rand.Float64()*2 - 1)
+			m.confetti[i].Vy = speed * (rand.Float64()*2 - 1)
 
 			m.confetti[i].Active = true
-			m.confetti[i].SpawnTime = time.Now()
-			m.confetti[i].Life = 1.0
-			// Heavier particles for wood debris
-			m.confetti[i].Gravity = 0.5 + rand.Float64()*0.3
-			m.confetti[i].FollowPiece = -3 // Special marker for box particles
+			m.confetti[i].Life = 30 // 30 frames lifetime
+			m.confetti[i].Color = "white"
 			m.confetti[i].GroundLevel = groundLevel
-			m.confetti[i].Landed = false
 
 			// Mix of debris symbols
 			if rand.Intn(4) == 0 {
-				m.confetti[i].Symbol = '*' // Bigger chunks
+				m.confetti[i].Symbol = '*'
 			} else {
-				m.confetti[i].Symbol = '.' // Smaller debris
+				m.confetti[i].Symbol = '.'
 			}
 
 			spawned++
-		}
-	}
-}
-
-func (m *Model) spawnBloodEffect(x, y int, targetY float64) {
-	for i := 0; i < MAX_BLOOD_EFFECTS; i++ {
-		if !m.bloodEffects[i].Active {
-			m.bloodEffects[i].X = float64(x)
-			m.bloodEffects[i].Y = float64(y)
-			m.bloodEffects[i].TargetY = targetY
-			m.bloodEffects[i].Active = true
-			m.bloodEffects[i].SpawnTime = time.Now()
-			break
 		}
 	}
 }
@@ -577,6 +571,32 @@ func (m *Model) activateHealthPowerup() {
 	}
 }
 
+func (m *Model) activateExtraLifePowerup() {
+	m.lives++
+}
+
+// consumeLife is called when playerHealth hits 0. Returns true if the player
+// survived (a life was spent, health restored), false if it was the final life
+// and the game is over.
+func (m *Model) consumeLife(killerIdx int) bool {
+	m.lives--
+	if m.lives > 0 {
+		m.playerHealth = 100
+		return true
+	}
+	m.lives = 0
+	m.gameOver = true
+	m.killerEnemyIndex = killerIdx
+	return false
+}
+
+func (m *Model) awardBonusLives() {
+	for m.score-m.lastBonusLifeScore >= BONUS_LIFE_SCORE {
+		m.lives++
+		m.lastBonusLifeScore += BONUS_LIFE_SCORE
+	}
+}
+
 func (m *Model) activateShotgunPowerup() {
 	m.shotgunAmmo = 10
 }
@@ -585,18 +605,31 @@ func (m *Model) activateScreenClearPowerup() {
 	// Trigger screen flash effect
 	m.screenFlash = true
 
+	for i := 0; i < MAX_THROWN_BOXES; i++ {
+		if m.thrownBoxes[i].Active {
+			m.breakThrownBox(i)
+		}
+	}
+
 	// Destroy all active enemies and give points for each sprite part
 	for i := 0; i < MAX_ENEMIES; i++ {
 		if m.enemies[i].Active {
 			// Count all sprite parts and give points
 			var sprite [3][4]byte
-			if m.enemies[i].EnemyType == 0 {
+			switch m.enemies[i].EnemyType {
+			case 0:
 				if m.enemies[i].Shooting {
 					sprite = enemyAShooting
 				} else {
 					sprite = enemyANormal
 				}
-			} else {
+			case 2:
+				if m.enemies[i].Shooting {
+					sprite = enemyCShooting
+				} else {
+					sprite = enemyCNormal
+				}
+			default:
 				if m.enemies[i].Shooting {
 					sprite = enemyBShooting
 				} else {
@@ -622,20 +655,18 @@ func (m *Model) activateScreenClearPowerup() {
 						if pieceIdx >= 0 {
 							m.brokenPieces[pieceIdx].X = float64(m.enemies[i].X + col)
 							m.brokenPieces[pieceIdx].Y = float64(m.enemies[i].Y + row)
-							m.brokenPieces[pieceIdx].Vx = (rand.Float64() - 0.5) * 4.0
-							m.brokenPieces[pieceIdx].Vy = -3.0 - rand.Float64()*2.0
+							m.brokenPieces[pieceIdx].Vx = (rand.Float64() - 0.5) * 2.0 // Small horizontal spread
+							m.brokenPieces[pieceIdx].Vy = -1.0 - rand.Float64()*0.5 // Small upward velocity
 							m.brokenPieces[pieceIdx].Char = sprite[row][col]
 							m.brokenPieces[pieceIdx].Active = true
-							m.brokenPieces[pieceIdx].BounceCount = 0
-							m.brokenPieces[pieceIdx].Life = 1.0
-							m.brokenPieces[pieceIdx].SpawnTime = time.Now()
+							m.brokenPieces[pieceIdx].Life = 30 // 30 frames
 							m.brokenPieces[pieceIdx].GroundLevel = float64(m.enemies[i].Y + 2)
 
-							// Spawn particles that follow this broken piece
+							// Spawn red particles at broken piece location
 							partX := m.enemies[i].X + col
 							partY := m.enemies[i].Y + row
 							groundLevel := float64(m.enemies[i].Y + 2)
-							m.spawnConfetti(partX, partY, 6, 3.0, sprite[row][col], pieceIdx, groundLevel)
+							m.spawnConfetti(partX, partY, 10, "red", groundLevel)
 						}
 
 						// Mark part as removed
@@ -697,7 +728,11 @@ func (m *Model) spawnLevelStartPowerups() {
 					if clearOfBoxes && clearOfPowerups && inGoodArea {
 						m.powerups[i].X = x
 						m.powerups[i].Y = y
-						m.powerups[i].Type = rand.Intn(3) // Random powerup type
+						if rand.Intn(EXTRA_LIFE_CHANCE) == 0 {
+							m.powerups[i].Type = POWERUP_EXTRA_LIFE
+						} else {
+							m.powerups[i].Type = rand.Intn(3) // Health / shotgun / screen clear
+						}
 						m.powerups[i].Active = true
 						m.powerups[i].SpawnTime = time.Now()
 						break
@@ -755,9 +790,6 @@ func (m *Model) checkLevelAdvancement() {
 		for i := 0; i < MAX_BROKEN_PIECES; i++ {
 			m.brokenPieces[i].Active = false
 		}
-		for i := 0; i < MAX_BLOOD_EFFECTS; i++ {
-			m.bloodEffects[i].Active = false
-		}
 		for i := 0; i < MAX_POWERUPS; i++ {
 			m.powerups[i].Active = false
 		}
@@ -810,6 +842,9 @@ func (m *Model) updateLevelTransition() {
 		}
 		// Reset health to 100 at start of new level
 		m.playerHealth = 100
+		for i := 0; i < MAX_THROWN_BOXES; i++ {
+			m.thrownBoxes[i].Active = false
+		}
 		// Initialize enemies for new level
 		m.initEnemies()
 		// Spawn powerups for new level
@@ -827,8 +862,60 @@ func (m *Model) countActiveEnemies() int {
 	return count
 }
 
+func (m *Model) tryThrowBox(enemyIdx int) bool {
+	for j := 0; j < MAX_THROWN_BOXES; j++ {
+		if m.thrownBoxes[j].Active && m.thrownBoxes[j].OwnerIdx == enemyIdx {
+			return false
+		}
+	}
+	for j := 0; j < MAX_THROWN_BOXES; j++ {
+		if !m.thrownBoxes[j].Active {
+			m.thrownBoxes[j].CenterX = float64(m.enemies[enemyIdx].X + 1)
+			m.thrownBoxes[j].CenterY = float64(m.enemies[enemyIdx].Y + 1)
+			m.thrownBoxes[j].Scale = 1.0
+			m.thrownBoxes[j].Active = true
+			m.thrownBoxes[j].OwnerIdx = enemyIdx
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) updateThrownBoxes() {
+	for i := 0; i < MAX_THROWN_BOXES; i++ {
+		if !m.thrownBoxes[i].Active {
+			continue
+		}
+		m.thrownBoxes[i].Scale += THROWN_BOX_GROW_RATE
+		if m.thrownBoxes[i].Scale >= THROWN_BOX_MAX_SCALE {
+			if !m.gameOver && m.playerHealth > 0 {
+				m.playerHealth -= THROWN_BOX_DAMAGE
+				if m.playerHealth < 0 {
+					m.playerHealth = 0
+				}
+				if m.playerHealth <= 0 {
+					m.consumeLife(m.thrownBoxes[i].OwnerIdx)
+				}
+			}
+			m.thrownBoxes[i].Active = false
+		}
+	}
+}
+
+func (m *Model) breakThrownBox(idx int) {
+	bx, by, bw, bh := m.thrownBoxes[idx].bounds()
+	centerX := bx + bw/2
+	centerY := by + bh/2
+	groundLevel := float64(by + bh - 1)
+	m.spawnBoxParticles(centerX, centerY, groundLevel)
+	m.thrownBoxes[idx].Active = false
+	m.score += 5
+}
+
 func (m *Model) updateEnemies() {
 	currentTime := time.Now()
+
+	m.awardBonusLives()
 
 	if !m.levelTransitioning {
 		m.checkLevelAdvancement()
@@ -872,7 +959,7 @@ func (m *Model) updateEnemies() {
 
 			// Check if enemy is shooting and can damage player
 			// Only damage once per shooting cycle
-			if m.enemies[i].Shooting && !m.gameOver && m.playerHealth > 0 {
+			if m.enemies[i].EnemyType != 2 && m.enemies[i].Shooting && !m.gameOver && m.playerHealth > 0 {
 				// Check if this is a new shooting cycle
 				shootElapsed := currentTime.Sub(m.enemies[i].LastShootChange)
 				damageElapsed := currentTime.Sub(m.enemies[i].LastDamageTime)
@@ -893,9 +980,18 @@ func (m *Model) updateEnemies() {
 
 						// Check for game over
 						if m.playerHealth <= 0 {
-							m.gameOver = true
-							m.killerEnemyIndex = i // Track which enemy killed the player
+							m.consumeLife(i)
 						}
+					}
+				}
+			}
+
+			if m.enemies[i].EnemyType == 2 && !m.gameOver && m.playerHealth > 0 {
+				if currentTime.Sub(m.enemies[i].LastThrow) > THROWN_BOX_COOLDOWN {
+					if m.tryThrowBox(i) {
+						m.enemies[i].LastThrow = currentTime
+						m.enemies[i].Shooting = true
+						m.enemies[i].LastShootChange = currentTime
 					}
 				}
 			}
@@ -1086,9 +1182,15 @@ func (m *Model) updateEnemies() {
 						m.enemies[i].Y = spawnY
 						m.enemies[i].Active = true
 						m.enemies[i].Exploding = false
-						m.enemies[i].EnemyType = rand.Intn(2)
+						enemyType := rand.Intn(2)
+						if m.level >= 2 && rand.Intn(SPECIAL_ENEMY_CHANCE) == 0 {
+							enemyType = 2
+						}
+						m.enemies[i].EnemyType = enemyType
 						m.enemies[i].Shooting = rand.Intn(3) == 0
 						m.enemies[i].LastShootChange = currentTime
+						m.enemies[i].LastThrow = currentTime
+						m.enemies[i].HitsTaken = 0
 						m.enemies[i].Flashing = false
 						m.enemies[i].FlashCount = 0
 						m.enemies[i].DamageFlash = false
@@ -1144,160 +1246,113 @@ func (m *Model) updateEnemies() {
 	// Update broken pieces
 	for i := 0; i < MAX_BROKEN_PIECES; i++ {
 		if m.brokenPieces[i].Active {
-			// Update life/fade (same as particles)
-			elapsed := currentTime.Sub(m.brokenPieces[i].SpawnTime)
-			m.brokenPieces[i].Life = 1.0 - float64(elapsed)/float64(CONFETTI_DURATION)
-
-			// Check if should disappear (same timing as particles)
-			if elapsed > CONFETTI_DURATION || m.brokenPieces[i].Life <= 0 {
-				// Clear bounce markers for this piece
-				for _, bounceLoc := range m.brokenPieces[i].BounceLocations {
-					if bounceLoc[0] >= 0 && bounceLoc[0] < SCREEN_WIDTH &&
-						bounceLoc[1] >= 0 && bounceLoc[1] < SCREEN_HEIGHT {
-						m.bounceMarkers[bounceLoc[1]][bounceLoc[0]] = false
-					}
-				}
+			// Decrement life
+			m.brokenPieces[i].Life--
+			if m.brokenPieces[i].Life <= 0 {
 				m.brokenPieces[i].Active = false
-				m.brokenPieces[i].BounceLocations = nil
 				continue
 			}
 
-			// Broken pieces (red particles) don't bounce - just fall straight down
-			// Apply gravity and physics
-			gravity := 0.4 + rand.Float64()*0.3
-			m.brokenPieces[i].Vy += gravity
+			// Apply stronger gravity
+			m.brokenPieces[i].Vy += 0.25
 
-			// Update position with realistic timestep
-			deltaTime := 0.6
+			// Update position
+			deltaTime := 1.0
 			m.brokenPieces[i].X += m.brokenPieces[i].Vx * deltaTime
 			m.brokenPieces[i].Y += m.brokenPieces[i].Vy * deltaTime
 
-			// Check for ground collision (at sprite leg level) - no bouncing
-			if m.brokenPieces[i].Y >= m.brokenPieces[i].GroundLevel {
-				// Stop at ground level - no bouncing for red particles
-				m.brokenPieces[i].Y = m.brokenPieces[i].GroundLevel
-				m.brokenPieces[i].Vy = 0
-				m.brokenPieces[i].Vx *= 0.75 // Ground friction
-				m.brokenPieces[i].BounceCount = 3 // Mark as finished bouncing
+			// Keep broken pieces on screen (don't let them fly off top)
+			if m.brokenPieces[i].Y < 0 {
+				m.brokenPieces[i].Y = 0
+				m.brokenPieces[i].Vy = 0.5 // Small downward velocity
 			}
 
-			// Air resistance for broken pieces
-			m.brokenPieces[i].Vx *= 0.98
-			m.brokenPieces[i].Vy *= 0.99
+			// Check for ground collision at enemy sprite bottom
+			if m.brokenPieces[i].Y >= m.brokenPieces[i].GroundLevel {
+				m.brokenPieces[i].Y = m.brokenPieces[i].GroundLevel
 
-			// Update particles that follow this piece - they should trail behind
-			for j := 0; j < MAX_CONFETTI; j++ {
-				if m.confetti[j].Active && m.confetti[j].FollowPiece == i && !m.confetti[j].Landed {
-					// Particles follow the piece with some lag
-					dx := m.brokenPieces[i].X - m.confetti[j].X
-					dy := m.brokenPieces[i].Y - m.confetti[j].Y
-					distance := math.Sqrt(dx*dx + dy*dy)
-					if distance > 0 {
-						// Attract particles to the piece
-						m.confetti[j].Vx += (dx / distance) * 0.3
-						m.confetti[j].Vy += (dy / distance) * 0.3
-					}
-					// Update ground level to match piece's ground level
-					m.confetti[j].GroundLevel = m.brokenPieces[i].GroundLevel
+				// Bounce with energy loss
+				if m.brokenPieces[i].Vy > 0.5 {
+					m.brokenPieces[i].Vy = -m.brokenPieces[i].Vy * 0.4
+					m.brokenPieces[i].Vx *= 0.8
+				} else {
+					// Stop bouncing and settle
+					m.brokenPieces[i].Vy = 0
+					m.brokenPieces[i].Vx *= 0.85
 				}
+			}
+
+			// Apply friction to settled pieces
+			if math.Abs(m.brokenPieces[i].Vy) < 0.1 {
+				m.brokenPieces[i].Vx *= 0.9
 			}
 		}
 	}
 
+	// Update confetti particles
 	for i := 0; i < MAX_CONFETTI; i++ {
 		if m.confetti[i].Active {
-			// Check particle type
-			isRicochet := m.confetti[i].FollowPiece == -2
-
-			// Check if this is a red particle (enemy hit particles)
-			isRedParticle := m.confetti[i].FollowPiece >= 0 // Enemy hit particles that follow broken pieces
-
-			if !m.confetti[i].Landed {
-				// Apply gravity (but not for ricochet particles)
-				if !isRicochet {
-					m.confetti[i].Vy += m.confetti[i].Gravity
-				}
-
-				// Update position with more realistic timestep
-				deltaTime := 0.6
-				m.confetti[i].X += m.confetti[i].Vx * deltaTime
-				m.confetti[i].Y += m.confetti[i].Vy * deltaTime
-
-				// Check for ground collision (at sprite leg level) - but not for ricochet particles
-				if !isRicochet && m.confetti[i].Y >= m.confetti[i].GroundLevel {
-					m.confetti[i].Y = m.confetti[i].GroundLevel
-
-					// Red particles don't bounce, others do
-					if isRedParticle {
-						// Red particles just stop at ground
-						m.confetti[i].Vy = 0
-						m.confetti[i].Vx *= 0.75 // Ground friction
-						m.confetti[i].Landed = true
-					} else {
-						// Other particles bounce realistically
-						if m.confetti[i].Vy > 0.5 {
-							m.confetti[i].Vy = -m.confetti[i].Vy * 0.4 // Bounce with energy loss
-							m.confetti[i].Vx *= 0.8 // Friction
-						} else {
-							// Stop bouncing when velocity is low
-							m.confetti[i].Vy = 0
-							m.confetti[i].Vx *= 0.85 // Ground friction
-							m.confetti[i].Landed = true
-						}
-					}
-				}
-
-				// Dynamic air resistance based on velocity
-				dragFactor := 0.96 + (math.Abs(m.confetti[i].Vx) + math.Abs(m.confetti[i].Vy)) * 0.002
-				if dragFactor > 0.99 {
-					dragFactor = 0.99
-				}
-				m.confetti[i].Vx *= dragFactor
-				m.confetti[i].Vy *= dragFactor
-
-				// Ricochet particles lose energy faster
-				if isRicochet {
-					m.confetti[i].Vx *= 0.92
-					m.confetti[i].Vy *= 0.92
-				}
-			} else {
-				// Particle is on ground - gradual sliding stop
-				m.confetti[i].Vx *= 0.9
-				if math.Abs(m.confetti[i].Vx) < 0.1 {
-					m.confetti[i].Vx = 0
-				}
-				m.confetti[i].Vy = 0
-			}
-
-			// Update life - ricochet particles fade much faster
-			elapsed := currentTime.Sub(m.confetti[i].SpawnTime)
-			var duration time.Duration
-			if isRicochet {
-				duration = 300 * time.Millisecond // Ricochet particles last only 300ms
-			} else {
-				duration = CONFETTI_DURATION // Box and enemy particles last normal duration
-			}
-			m.confetti[i].Life = 1.0 - float64(elapsed)/float64(duration)
-
-			if elapsed > duration || m.confetti[i].Life <= 0 {
-				// Don't clear ground marker here - let it fade naturally
+			// Decrement life
+			m.confetti[i].Life--
+			if m.confetti[i].Life <= 0 {
 				m.confetti[i].Active = false
-				m.confetti[i].FollowPiece = -1
+				continue
 			}
-		}
-	}
 
-	// Update blood effects
-	for i := 0; i < MAX_BLOOD_EFFECTS; i++ {
-		if m.bloodEffects[i].Active {
-			elapsed := currentTime.Sub(m.bloodEffects[i].SpawnTime)
+			// Apply stronger gravity (but not to yellow ricochet particles)
+			if m.confetti[i].Color != "yellow" {
+				m.confetti[i].Vy += 0.25
+			}
 
-			// Move blood down slowly (0.1 units per 100ms)
-			m.bloodEffects[i].Y += 0.1
+			// Update position
+			deltaTime := 1.0
+			m.confetti[i].X += m.confetti[i].Vx * deltaTime
+			m.confetti[i].Y += m.confetti[i].Vy * deltaTime
 
-			// Remove blood effect if it reaches target or after 5 seconds
-			if m.bloodEffects[i].Y >= m.bloodEffects[i].TargetY || elapsed > 5*time.Second {
-				m.bloodEffects[i].Active = false
+			// Keep particles on screen (don't let them fly off top)
+			if m.confetti[i].Y < 0 {
+				m.confetti[i].Y = 0
+				m.confetti[i].Vy = 0.5 // Small downward velocity
+			}
+
+			// Check for box collision - just deactivate particle
+			hitBox := false
+			for b := 0; b < m.numBoxes; b++ {
+				boxX := m.boxPositions[b][0]
+				boxY := m.boxPositions[b][1]
+				particleX := int(m.confetti[i].X)
+				particleY := int(m.confetti[i].Y)
+
+				if particleX >= boxX && particleX < boxX+BOX_WIDTH &&
+					particleY >= boxY && particleY < boxY+BOX_HEIGHT {
+					m.confetti[i].Active = false
+					hitBox = true
+					break
+				}
+			}
+
+			if hitBox {
+				continue
+			}
+
+			// Check for ground collision at ground level (but not for yellow ricochet particles)
+			if m.confetti[i].Color != "yellow" && m.confetti[i].Y >= m.confetti[i].GroundLevel {
+				m.confetti[i].Y = m.confetti[i].GroundLevel
+
+				// Bounce with energy loss
+				if m.confetti[i].Vy > 0.5 {
+					m.confetti[i].Vy = -m.confetti[i].Vy * 0.4
+					m.confetti[i].Vx *= 0.8
+				} else {
+					// Stop bouncing and settle
+					m.confetti[i].Vy = 0
+					m.confetti[i].Vx *= 0.85
+				}
+			}
+
+			// Apply friction to settled particles (but not to yellow ricochet particles)
+			if m.confetti[i].Color != "yellow" && math.Abs(m.confetti[i].Vy) < 0.1 {
+				m.confetti[i].Vx *= 0.9
 			}
 		}
 	}
@@ -1344,13 +1399,20 @@ func (m *Model) drawEnemies() {
 			if shouldDraw {
 				var sprite [3][4]byte
 
-				if m.enemies[i].EnemyType == 0 {
+				switch m.enemies[i].EnemyType {
+				case 0:
 					if m.enemies[i].Shooting {
 						sprite = enemyAShooting
 					} else {
 						sprite = enemyANormal
 					}
-				} else {
+				case 2:
+					if m.enemies[i].Shooting {
+						sprite = enemyCShooting
+					} else {
+						sprite = enemyCNormal
+					}
+				default:
 					if m.enemies[i].Shooting {
 						sprite = enemyBShooting
 					} else {
@@ -1389,19 +1451,6 @@ func (m *Model) drawEnemies() {
 		}
 	}
 
-	// Draw blood effects
-	for i := 0; i < MAX_BLOOD_EFFECTS; i++ {
-		if m.bloodEffects[i].Active {
-			screenX := int(m.bloodEffects[i].X)
-			screenY := int(m.bloodEffects[i].Y)
-
-			if screenX >= 0 && screenX < SCREEN_WIDTH &&
-				screenY >= 0 && screenY < SCREEN_HEIGHT {
-				m.gameScreen.Screen[screenY][screenX] = '*'
-			}
-		}
-	}
-
 	// Draw powerups
 	for i := 0; i < MAX_POWERUPS; i++ {
 		if m.powerups[i].Active {
@@ -1421,7 +1470,44 @@ func (m *Model) drawEnemies() {
 					}
 				case POWERUP_SCREENCLEAR:
 					m.gameScreen.Screen[screenY][screenX] = 'o'
+				case POWERUP_EXTRA_LIFE:
+					m.gameScreen.Screen[screenY][screenX] = '+'
+					if screenX+1 < SCREEN_WIDTH {
+						m.gameScreen.Screen[screenY][screenX+1] = '1'
+					}
 				}
+			}
+		}
+	}
+
+	for i := 0; i < MAX_THROWN_BOXES; i++ {
+		if !m.thrownBoxes[i].Active {
+			continue
+		}
+		bx, by, bw, bh := m.thrownBoxes[i].bounds()
+		for row := 0; row < bh; row++ {
+			for col := 0; col < bw; col++ {
+				screenX := bx + col
+				screenY := by + row
+				if screenX < 0 || screenX >= SCREEN_WIDTH ||
+					screenY < 0 || screenY >= SCREEN_HEIGHT {
+					continue
+				}
+				var ch byte
+				isCorner := (row == 0 || row == bh-1) && (col == 0 || col == bw-1)
+				isTopBottom := row == 0 || row == bh-1
+				isSide := col == 0 || col == bw-1
+				switch {
+				case isCorner:
+					ch = '+'
+				case isTopBottom:
+					ch = '-'
+				case isSide:
+					ch = '|'
+				default:
+					continue
+				}
+				m.gameScreen.Screen[screenY][screenX] = ch
 			}
 		}
 	}
@@ -1575,6 +1661,28 @@ func (m Model) renderScreen() string {
 
 	for y := 0; y < SCREEN_HEIGHT; y++ {
 		sb.WriteString(strings.Repeat(" ", offsetX))
+		// Draw RELOAD text in center of screen when needs reload
+		if m.needsReload && y == SCREEN_HEIGHT/2 {
+			reloadMsg := "RELOAD"
+			msgX := (SCREEN_WIDTH - len(reloadMsg)) / 2
+			sb.WriteString("\033[90m|\033[0m")
+			for x := 0; x < SCREEN_WIDTH; x++ {
+				if x >= msgX && x < msgX+len(reloadMsg) {
+					// Flash red - fast flash (every 300ms)
+					currentTime := time.Now()
+					flashOn := (currentTime.UnixMilli()/300)%2 == 0
+					if flashOn {
+						sb.WriteString(fmt.Sprintf("\033[1m\033[91m%c\033[0m", reloadMsg[x-msgX]))
+					} else {
+						sb.WriteString(fmt.Sprintf("\033[1m\033[31m%c\033[0m", reloadMsg[x-msgX]))
+					}
+				} else {
+					sb.WriteString(" ")
+				}
+			}
+			sb.WriteString("\033[90m|\033[0m\n")
+			continue
+		}
 		// Draw GAME OVER text in center of screen when game over
 		if m.gameOver && y == SCREEN_HEIGHT/2 {
 			gameOverMsg := "GAME OVER"
@@ -1613,6 +1721,29 @@ func (m Model) renderScreen() string {
 			isDamageFlash := false // Check if this position is part of a damage-flashing enemy
 			isHeadshotText := false
 			headshotChar := byte(' ')
+			isSpecialEnemy := false
+			isThrownBox := false
+
+			for i := 0; i < MAX_ENEMIES; i++ {
+				if m.enemies[i].Active && m.enemies[i].EnemyType == 2 {
+					if x >= m.enemies[i].X && x < m.enemies[i].X+3 &&
+						y >= m.enemies[i].Y && y < m.enemies[i].Y+3 {
+						isSpecialEnemy = true
+						break
+					}
+				}
+			}
+
+			for i := 0; i < MAX_THROWN_BOXES; i++ {
+				if !m.thrownBoxes[i].Active {
+					continue
+				}
+				bx, by, bw, bh := m.thrownBoxes[i].bounds()
+				if x >= bx && x < bx+bw && y >= by && y < by+bh {
+					isThrownBox = true
+					break
+				}
+			}
 
 			// Check for headshot text position (to the right of enemy)
 			for i := 0; i < MAX_ENEMIES; i++ {
@@ -1694,18 +1825,21 @@ func (m Model) renderScreen() string {
 			} else if isDamageFlash {
 				// Flash enemy blue when they damage player
 				sb.WriteString(fmt.Sprintf("\033[94m%c\033[0m", ch)) // Blue for damage flash
+			} else if isThrownBox {
+				sb.WriteString(fmt.Sprintf("\033[1m\033[93m%c\033[0m", ch)) // Bright yellow for thrown box
+			} else if isSpecialEnemy {
+				sb.WriteString(fmt.Sprintf("\033[95m%c\033[0m", ch)) // Magenta for special enemy
 			} else if isBrokenPiece {
 				sb.WriteString(fmt.Sprintf("\033[91m%c\033[0m", ch)) // Bright red for broken pieces
-			} else if m.bounceMarkers[y][x] {
-				sb.WriteString(fmt.Sprintf("\033[91m%c\033[0m", ch)) // Red for bounce markers
-			} else if ch == '+' || ch == '=' || ch == ':' || ch == 'o' {
+			} else if ch == '+' || ch == '=' || ch == ':' || ch == 'o' || ch == '1' {
 				// Color powerups
 				isPowerup := false
 				powerupType := -1
 				for j := 0; j < MAX_POWERUPS; j++ {
 					if m.powerups[j].Active {
+						twoWide := m.powerups[j].Type == POWERUP_SHOTGUN || m.powerups[j].Type == POWERUP_EXTRA_LIFE
 						if (x == m.powerups[j].X && y == m.powerups[j].Y) ||
-							(m.powerups[j].Type == POWERUP_SHOTGUN && x == m.powerups[j].X+1 && y == m.powerups[j].Y) {
+							(twoWide && x == m.powerups[j].X+1 && y == m.powerups[j].Y) {
 							isPowerup = true
 							powerupType = m.powerups[j].Type
 							break
@@ -1720,6 +1854,8 @@ func (m Model) renderScreen() string {
 						sb.WriteString(fmt.Sprintf("\033[92m%c\033[0m", ch)) // Green for shotgun
 					case POWERUP_SCREENCLEAR:
 						sb.WriteString(fmt.Sprintf("\033[94m%c\033[0m", ch)) // Blue for screen clear
+					case POWERUP_EXTRA_LIFE:
+						sb.WriteString(fmt.Sprintf("\033[1m\033[95m%c\033[0m", ch)) // Bold magenta for extra life
 					default:
 						sb.WriteString(fmt.Sprintf("%c", ch))
 					}
@@ -1745,10 +1881,10 @@ func (m Model) renderScreen() string {
 					isBox := false
 					for j := 0; j < MAX_CONFETTI; j++ {
 						if m.confetti[j].Active && int(m.confetti[j].X) == x && int(m.confetti[j].Y) == y {
-							if m.confetti[j].FollowPiece == -2 {
+							if m.confetti[j].Color == "yellow" {
 								isRicochet = true
 								break
-							} else if m.confetti[j].FollowPiece == -3 {
+							} else if m.confetti[j].Color == "white" {
 								isBox = true
 								break
 							}
@@ -1817,6 +1953,8 @@ func (m Model) renderScreen() string {
 		statusLine.WriteString(fmt.Sprintf("\033[36mScore: %d  Level: %d  Next Level: %d pts\033[0m", m.score, m.level, pointsForNextLevel))
 	}
 
+	statusLine.WriteString(fmt.Sprintf("  \033[90mLives: \033[1m\033[95m%d\033[0m", m.lives))
+
 	// Add HP bar
 	statusLine.WriteString("  ")
 	statusLine.WriteString("\033[90mHP: \033[0m")
@@ -1832,11 +1970,23 @@ func (m Model) renderScreen() string {
 	// Write status line
 	sb.WriteString(statusLine.String())
 
+	// Add regular ammo counter (always visible)
+	sb.WriteString("  ")
+	sb.WriteString("\033[90mAmmo: \033[0m")
+	for i := 0; i < m.ammo; i++ {
+		sb.WriteString("\033[97m|\033[0m") // White bars for regular ammo
+	}
+	// Show empty slots
+	for i := m.ammo; i < 10; i++ {
+		sb.WriteString("\033[90m|\033[0m") // Dark gray for empty slots
+	}
+
 	// Add shotgun ammo counter if player has shotgun ammo
 	if m.shotgunAmmo > 0 {
 		sb.WriteString("  ")
+		sb.WriteString("\033[90mShotgun: \033[0m")
 		for i := 0; i < m.shotgunAmmo && i < 10; i++ {
-			sb.WriteString("\033[92m|\033[0m") // Green bars for ammo
+			sb.WriteString("\033[92m|\033[0m") // Green bars for shotgun ammo
 		}
 	}
 
@@ -1849,9 +1999,9 @@ func (m *Model) handleClickAt(x, y int) {
 	// Check for powerup clicks first
 	for i := 0; i < MAX_POWERUPS; i++ {
 		if m.powerups[i].Active {
-			// Check if click is on powerup (accounting for shotgun's 2-character width)
+			// Check if click is on powerup (accounting for 2-character wide sprites)
 			powerupHit := false
-			if m.powerups[i].Type == POWERUP_SHOTGUN {
+			if m.powerups[i].Type == POWERUP_SHOTGUN || m.powerups[i].Type == POWERUP_EXTRA_LIFE {
 				powerupHit = (x == m.powerups[i].X || x == m.powerups[i].X+1) && y == m.powerups[i].Y
 			} else {
 				powerupHit = x == m.powerups[i].X && y == m.powerups[i].Y
@@ -1865,10 +2015,23 @@ func (m *Model) handleClickAt(x, y int) {
 					m.activateShotgunPowerup()
 				case POWERUP_SCREENCLEAR:
 					m.activateScreenClearPowerup()
+				case POWERUP_EXTRA_LIFE:
+					m.activateExtraLifePowerup()
 				}
 				m.powerups[i].Active = false // Remove powerup
 				return
 			}
+		}
+	}
+
+	for i := 0; i < MAX_THROWN_BOXES; i++ {
+		if !m.thrownBoxes[i].Active {
+			continue
+		}
+		bx, by, bw, bh := m.thrownBoxes[i].bounds()
+		if x >= bx && x < bx+bw && y >= by && y < by+bh {
+			m.breakThrownBox(i)
+			return
 		}
 	}
 
@@ -1881,19 +2044,35 @@ func (m *Model) handleClickAt(x, y int) {
 				y >= m.enemies[i].Y && y < m.enemies[i].Y+3 {
 				enemyHit = true
 
+				if m.enemies[i].EnemyType == 2 && !m.enemies[i].Exploding && m.enemies[i].HitsTaken == 0 {
+					m.enemies[i].HitsTaken = 1
+					m.enemies[i].DamageFlash = true
+					m.enemies[i].DamageFlashStart = time.Now()
+					m.score += 5
+					m.spawnRicochetParticles(x, y)
+					break
+				}
+
 				// Calculate relative position within sprite
 				relX := x - m.enemies[i].X
 				relY := y - m.enemies[i].Y
 
 				// Get the character from the sprite at clicked position
 				var sprite [3][4]byte
-				if m.enemies[i].EnemyType == 0 {
+				switch m.enemies[i].EnemyType {
+				case 0:
 					if m.enemies[i].Shooting {
 						sprite = enemyAShooting
 					} else {
 						sprite = enemyANormal
 					}
-				} else {
+				case 2:
+					if m.enemies[i].Shooting {
+						sprite = enemyCShooting
+					} else {
+						sprite = enemyCNormal
+					}
+				default:
 					if m.enemies[i].Shooting {
 						sprite = enemyBShooting
 					} else {
@@ -1927,14 +2106,11 @@ func (m *Model) handleClickAt(x, y int) {
 					if pieceIdx >= 0 && clickedChar != ' ' {
 						m.brokenPieces[pieceIdx].X = float64(m.enemies[i].X + relX)
 						m.brokenPieces[pieceIdx].Y = float64(m.enemies[i].Y + relY)
-						m.brokenPieces[pieceIdx].Vx = (rand.Float64() - 0.5) * 3.0 // Random horizontal velocity
-						m.brokenPieces[pieceIdx].Vy = -2.0 - rand.Float64()*2.0    // Upward velocity
+						m.brokenPieces[pieceIdx].Vx = (rand.Float64() - 0.5) * 2.5 // Small horizontal spread
+						m.brokenPieces[pieceIdx].Vy = -1.0 - rand.Float64()*0.5    // Small upward velocity
 						m.brokenPieces[pieceIdx].Char = clickedChar
 						m.brokenPieces[pieceIdx].Active = true
-						m.brokenPieces[pieceIdx].BounceCount = 0
-						m.brokenPieces[pieceIdx].Life = 1.0
-						m.brokenPieces[pieceIdx].SpawnTime = time.Now() // Track spawn time for fade
-						// Ground is at sprite leg level (row 2 of 3-row sprite)
+						m.brokenPieces[pieceIdx].Life = 30 // 30 frames
 						m.brokenPieces[pieceIdx].GroundLevel = float64(m.enemies[i].Y + 2)
 					}
 				}
@@ -1970,22 +2146,21 @@ func (m *Model) handleClickAt(x, y int) {
 					boxY := m.boxPositions[b][1]
 					if enemyCenterX >= boxX && enemyCenterX < boxX+BOX_WIDTH &&
 						enemyCenterY >= boxY && enemyCenterY < boxY+BOX_HEIGHT {
-						// Enemy is in front of box, spawn blood effect
-						m.spawnBloodEffect(x, y, float64(boxY+BOX_HEIGHT-1))
+						// Enemy is in front of box (blood effect removed)
 						break
 					}
 				}
 
-				// Spawn particles from the clicked location that follow the piece (only for new hits)
+				// Spawn particles from the clicked location (only for new hits)
 				if !alreadyRemoved && clickedChar != ' ' {
 					clickWorldX := m.enemies[i].X + relX
 					clickWorldY := m.enemies[i].Y + relY
-					groundLevel := float64(m.enemies[i].Y + 2)
-					particleCount := 5
+					particleCount := 12
 					if isHeadshot {
-						particleCount = 8 // Reasonable amount for headshot
+						particleCount = 20
 					}
-					m.spawnConfetti(clickWorldX, clickWorldY, particleCount, 2.0, clickedChar, pieceIdx, groundLevel)
+					groundLevel := float64(m.enemies[i].Y + 2)
+					m.spawnConfetti(clickWorldX, clickWorldY, particleCount, "red", groundLevel)
 				}
 				break
 			}
@@ -2000,7 +2175,8 @@ func (m *Model) handleClickAt(x, y int) {
 			if x >= boxX && x < boxX+BOX_WIDTH &&
 				y >= boxY && y < boxY+BOX_HEIGHT {
 				boxHit = true
-				m.spawnBoxParticles(x, y, float64(boxY+BOX_HEIGHT-1))
+				groundLevel := float64(boxY + BOX_HEIGHT - 1)
+				m.spawnBoxParticles(x, y, groundLevel)
 				break
 			}
 		}
@@ -2014,9 +2190,12 @@ func (m *Model) handleClickAt(x, y int) {
 
 func (m *Model) handleClick(x, y int) {
 	if m.shotgunAmmo > 0 {
-		// Shotgun mode - affect larger 5x5 area for easier targeting
+		// Shotgun mode - diamond spread (5x5 square with corners removed)
 		for dy := -2; dy <= 2; dy++ {
 			for dx := -2; dx <= 2; dx++ {
+				if abs(dx)+abs(dy) > 2 {
+					continue
+				}
 				clickX := x + dx
 				clickY := y + dy
 				if clickX >= 0 && clickX < SCREEN_WIDTH && clickY >= 0 && clickY < SCREEN_HEIGHT {
@@ -2031,12 +2210,25 @@ func (m *Model) handleClick(x, y int) {
 	}
 }
 
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "Q", "ctrl+c":
 			return m, tea.Quit
+		case "r", "R":
+			if m.gameStarted && !m.gameOver && !m.levelTransitioning {
+				m.ammo = 10
+				m.needsReload = false
+			}
+			return m, nil
 		case " ":
 			if !m.gameStarted {
 				m.gameStarted = true
@@ -2047,6 +2239,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.levelTransitioning = false
 				m.gameOver = false
 				m.killerEnemyIndex = -1
+				m.ammo = 10
+				m.needsReload = false
+				m.lives = STARTING_LIVES
+				m.lastBonusLifeScore = 0
 				// Clear all enemies
 				for i := 0; i < MAX_ENEMIES; i++ {
 					m.enemies[i].Active = false
@@ -2059,11 +2255,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				for i := 0; i < MAX_BROKEN_PIECES; i++ {
 					m.brokenPieces[i].Active = false
 				}
-				for i := 0; i < MAX_BLOOD_EFFECTS; i++ {
-					m.bloodEffects[i].Active = false
-				}
 				for i := 0; i < MAX_POWERUPS; i++ {
 					m.powerups[i].Active = false
+				}
+				for i := 0; i < MAX_THROWN_BOXES; i++ {
+					m.thrownBoxes[i].Active = false
 				}
 				m.shotgunAmmo = 0 // Reset shotgun ammo
 				m.initBoxes()
@@ -2077,6 +2273,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.lastLevelScore = 0
 				m.levelTransitioning = false
 				m.killerEnemyIndex = -1
+				m.ammo = 10
+				m.needsReload = false
+				m.lives = STARTING_LIVES
+				m.lastBonusLifeScore = 0
 				// Clear all enemies
 				for i := 0; i < MAX_ENEMIES; i++ {
 					m.enemies[i].Active = false
@@ -2089,11 +2289,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				for i := 0; i < MAX_BROKEN_PIECES; i++ {
 					m.brokenPieces[i].Active = false
 				}
-				for i := 0; i < MAX_BLOOD_EFFECTS; i++ {
-					m.bloodEffects[i].Active = false
-				}
 				for i := 0; i < MAX_POWERUPS; i++ {
 					m.powerups[i].Active = false
+				}
+				for i := 0; i < MAX_THROWN_BOXES; i++ {
+					m.thrownBoxes[i].Active = false
 				}
 				m.shotgunAmmo = 0 // Reset shotgun ammo
 				m.initBoxes()
@@ -2137,7 +2337,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 				if !m.levelTransitioning && !m.gameOver {
-					m.handleClick(x, y)
+					// Check if player needs to reload
+					if m.needsReload {
+						// Clicks inside play area do nothing during reload
+						return m, nil
+					}
+					// Check if player has ammo (excluding shotgun ammo)
+					if m.ammo > 0 && m.shotgunAmmo == 0 {
+						m.handleClick(x, y)
+						m.ammo--
+						if m.ammo == 0 {
+							m.needsReload = true
+						}
+					} else if m.shotgunAmmo > 0 {
+						// Shotgun doesn't consume regular ammo
+						m.handleClick(x, y)
+					}
+				}
+			}
+		} else {
+			// Click outside play area
+			if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+				if !m.levelTransitioning && !m.gameOver {
+					// Reload!
+					m.ammo = 10
+					m.needsReload = false
 				}
 			}
 		}
@@ -2153,6 +2377,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Freeze game updates during game over
 		if !m.gameOver {
 			m.updateEnemies()
+			m.updateThrownBoxes()
 		}
 
 		m.drawEnemies()
